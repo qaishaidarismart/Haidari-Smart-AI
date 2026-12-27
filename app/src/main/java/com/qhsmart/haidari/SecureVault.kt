@@ -9,19 +9,20 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
-/** Small AES/GCM vault backed by a non-exportable Android Keystore key. */
-class SecureVault {
-    private val alias = "haidari_smart_ai_vault_v1"
-    private val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+object SecureVault {
+    private const val STORE = "AndroidKeyStore"
+    private const val ALIAS = "qh_smart_ai_aes_key"
 
     private fun key(): SecretKey {
-        (store.getKey(alias, null) as? SecretKey)?.let { return it }
-        val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+        val ks = KeyStore.getInstance(STORE).apply { load(null) }
+        (ks.getKey(ALIAS, null) as? SecretKey)?.let { return it }
+        val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, STORE)
         generator.init(
             KeyGenParameterSpec.Builder(
-                alias,
+                ALIAS,
                 KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
-            ).setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            )
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
                 .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
                 .setRandomizedEncryptionRequired(true)
                 .build()
@@ -33,14 +34,15 @@ class SecureVault {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, key())
         val encrypted = cipher.doFinal(value.toByteArray(Charsets.UTF_8))
-        return Base64.encodeToString(cipher.iv + encrypted, Base64.NO_WRAP)
+        val combined = cipher.iv + encrypted
+        return Base64.encodeToString(combined, Base64.NO_WRAP)
     }
 
     fun decrypt(value: String): String? = runCatching {
-        val raw = Base64.decode(value, Base64.NO_WRAP)
-        require(raw.size > 12)
-        val iv = raw.copyOfRange(0, 12)
-        val payload = raw.copyOfRange(12, raw.size)
+        val combined = Base64.decode(value, Base64.NO_WRAP)
+        require(combined.size > 12)
+        val iv = combined.copyOfRange(0, 12)
+        val payload = combined.copyOfRange(12, combined.size)
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, iv))
         String(cipher.doFinal(payload), Charsets.UTF_8)

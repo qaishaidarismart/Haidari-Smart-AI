@@ -3,11 +3,29 @@ package com.qhsmart.haidari
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Bundle
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
+import android.os.Handler
+import android.os.Looper
+import android.graphics.SurfaceTexture
+import android.hardware.camera2.CameraCaptureSession
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraDevice
+import android.hardware.camera2.CameraManager
+import android.view.Surface
+import android.view.TextureView
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.foundation.Canvas
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.RepeatMode
@@ -15,7 +33,6 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -24,21 +41,23 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.*
+import androidx.compose.material.icons.filled.Call
+import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.Photo
+import androidx.compose.material.icons.filled.Send
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -47,412 +66,532 @@ import coil.compose.AsyncImage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import org.json.JSONArray
-import org.json.JSONObject
-import java.net.HttpURLConnection
-import java.net.URL
 import java.util.Locale
 
-private val Ink = Color(0xFF070A10)
-private val Panel = Color(0xFF111925)
-private val Silver = Color(0xFFD6E0EB)
-private val Blue = Color(0xFF39A9FF)
-private val Muted = Color(0xFF91A1B5)
+private val Night = Color(0xFF080B12)
+private val Panel = Color(0xFF121A27)
+private val Silver = Color(0xFFD8E1EC)
+private val Blue = Color(0xFF43B8FF)
+private val Muted = Color(0xFF91A2B7)
 
 class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
-    private lateinit var tts: TextToSpeech
+    private var tts: TextToSpeech? = null
     private var ttsReady = false
+    private var speechCallback: ((Boolean, Float) -> Unit)? = null
+    private var speechText = ""
+    private var rangeSeen = false
+    private val handler = Handler(Looper.getMainLooper())
+    private var tick: Runnable? = null
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         tts = TextToSpeech(this, this)
-        setContent { MaterialTheme(colorScheme = darkColorScheme(
-            background = Ink, surface = Panel, primary = Blue, onPrimary = Ink,
-            onBackground = Silver, onSurface = Silver
-        )) { HaidariApp(::speak) } }
+        setContent { HaidariApp(onSpeak = ::speak, onStopSpeak = ::stopSpeaking, onListen = ::listen) }
     }
     override fun onInit(status: Int) {
-        if (status == TextToSpeech.SUCCESS) {
-            ttsReady = true
-            // Persian is a fallback locale; installed engines determine actual voice/accent.
-            tts.language = Locale("fa", "IR")
-            // Prefer a Persian voice whose engine name suggests female, if one is installed.
-            val femaleFaVoice = tts.voices?.firstOrNull {
-                it.locale.language == "fa" &&
-                    listOf("female", "woman", "fem").any { token ->
-                        it.name.lowercase(Locale.ROOT).contains(token)
-                    }
-            }
-            if (femaleFaVoice != null) tts.voice = femaleFaVoice
+        ttsReady = status == TextToSpeech.SUCCESS
+        if (ttsReady) {
+            val result = tts?.setLanguage(Locale("fa", "IR"))
+            tts?.setSpeechRate(0.92f)
+            // Voice gender and Afghan Dari accent depend on the installed TTS engine.
         }
     }
-    private fun speak(text: String) {
-        if (ttsReady) tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "qh-${System.currentTimeMillis()}")
+    private fun mouthFor(ch: Char): Float = when {
+        ch.isWhitespace() -> 0.05f
+        ch in "اآوؤ" -> 1f
+        ch in "یيېەه" -> 0.55f
+        ch in "بپم" -> 0.08f
+        ch in "ف" -> 0.25f
+        else -> 0.45f
+    }
+    private fun stopTicks() { tick?.let { handler.removeCallbacks(it) }; tick = null }
+    private fun speak(text: String, callback: (Boolean, Float) -> Unit) {
+        speechCallback = callback; speechText = text; rangeSeen = false; stopTicks()
+        if (!ttsReady) { callback(false, 0f); return }
+        tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+            override fun onStart(id: String?) {
+                runOnUiThread {
+                    callback(true, 0.5f)
+                    // Fallback timing (~13 chars/sec) if engine sends no range events.
+                    var i = 0
+                    val r = object : Runnable {
+                        override fun run() {
+                            if (!rangeSeen && speechText.isNotEmpty()) {
+                                val ch = speechText[i % speechText.length]
+                                callback(true, mouthFor(ch)); i++
+                            }
+                            handler.postDelayed(this, 75)
+                        }
+                    }
+                    tick = r; handler.post(r)
+                }
+            }
+            override fun onRangeStart(id: String?, start: Int, end: Int, frame: Int) {
+                rangeSeen = true
+                val ch = speechText.getOrNull(start) ?: ' '
+                runOnUiThread { callback(true, mouthFor(ch)) }
+            }
+            override fun onDone(id: String?) { runOnUiThread { stopTicks(); callback(false, 0f) } }
+            @Deprecated("deprecated") override fun onError(id: String?) { runOnUiThread { stopTicks(); callback(false, 0f) } }
+            override fun onError(id: String?, code: Int) { runOnUiThread { stopTicks(); callback(false, 0f) } }
+        })
+        tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "qh_reply")
+    }
+    private fun stopSpeaking() { tts?.stop(); stopTicks(); speechCallback?.invoke(false, 0f) }
+    private fun listen(onResult: (String) -> Unit, onError: (String) -> Unit) {
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            onError("تشخیص گفتار در این دستگاه در دسترس نیست.")
+            return
+        }
+        val recognizer = SpeechRecognizer.createSpeechRecognizer(this)
+        recognizer.setRecognitionListener(object : android.speech.RecognitionListener {
+            override fun onReadyForSpeech(params: Bundle?) {}
+            override fun onBeginningOfSpeech() {}
+            override fun onRmsChanged(rmsdB: Float) {}
+            override fun onBufferReceived(buffer: ByteArray?) {}
+            override fun onEndOfSpeech() {}
+            override fun onError(error: Int) { recognizer.destroy(); onError("شنیدن صدا موفق نشد. دوباره کوشش کنید.") }
+            override fun onResults(results: Bundle?) {
+                val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
+                recognizer.destroy()
+                if (text.isNotBlank()) onResult(text) else onError("گفتار تشخیص داده نشد.")
+            }
+            override fun onPartialResults(partialResults: Bundle?) {}
+            override fun onEvent(eventType: Int, params: Bundle?) {}
+        })
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "fa-IR")
+            putExtra(RecognizerIntent.EXTRA_PROMPT, "لطفاً صحبت کنید")
+        }
+        recognizer.startListening(intent)
     }
     override fun onDestroy() {
-        if (::tts.isInitialized) { tts.stop(); tts.shutdown() }
+        tts?.stop()
+        tts?.shutdown()
         super.onDestroy()
     }
 }
 
 @Composable
-private fun HaidariApp(speak: (String) -> Unit) {
+private fun HaidariApp(
+    onSpeak: (String, (Boolean, Float) -> Unit) -> Unit,
+    onStopSpeak: () -> Unit,
+    onListen: (onResult: (String) -> Unit, onError: (String) -> Unit) -> Unit
+) {
     val context = LocalContext.current
     val store = remember { LocalStore(context) }
-    val vault = remember { SecureVault() }
     val scope = rememberCoroutineScope()
-    var configured by remember { mutableStateOf(store.isConfigured()) }
     var unlocked by remember { mutableStateOf(false) }
+    var setup by remember { mutableStateOf(!store.hasPin()) }
     var pin by remember { mutableStateOf("") }
-    var confirm by remember { mutableStateOf("") }
-    var loginError by remember { mutableStateOf("") }
-    var avatar by remember { mutableStateOf(store.avatar()) }
+    var pin2 by remember { mutableStateOf("") }
+    var pinError by remember { mutableStateOf("") }
     var page by remember { mutableStateOf("home") }
-    var status by remember { mutableStateOf("آماده") }
-    var transcript by remember { mutableStateOf("") }
-    var reply by remember { mutableStateOf("") }
-    var history by remember { mutableStateOf(store.history()) }
-    var baseUrl by remember { mutableStateOf(store.baseUrl()) }
+    var avatar by remember { mutableStateOf(store.avatar()) }
+    var endpoint by remember { mutableStateOf(store.endpoint()) }
     var model by remember { mutableStateOf(store.model()) }
-    var apiKey by remember { mutableStateOf(vault.decrypt(context.getSharedPreferences("vault_ref", 0).getString("api_key", "") ?: "") ?: "") }
+    var apiKey by remember { mutableStateOf(store.apiKey()) }
+    var prompt by remember { mutableStateOf("") }
+    var answer by remember { mutableStateOf("سلام! من دستیار هوشمند شما هستم. برای آغاز، دکمهٔ تماس یا میکروفون را لمس کنید.") }
     var busy by remember { mutableStateOf(false) }
+    var status by remember { mutableStateOf("آماده") }
+    var history by remember { mutableStateOf(store.history()) }
+    var showPinChange by remember { mutableStateOf(false) }
+    var speaking by remember { mutableStateOf(false) }
+    var mouth by remember { mutableStateOf(0f) }
+    var listening by remember { mutableStateOf(false) }
+    val speakCb: (Boolean, Float) -> Unit = { sp, m -> speaking = sp; mouth = m }
 
-    val photoPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        uri?.let {
-            runCatching {
-                context.contentResolver.takePersistableUriPermission(
-                    it, Intent.FLAG_GRANT_READ_URI_PERMISSION
-                )
-            }
-            avatar = it.toString()
-            store.saveAvatar(it.toString())
+    val photoPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+        if (uri != null) {
+            runCatching { context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+            avatar = uri.toString()
+            store.saveAvatar(uri.toString())
         }
     }
-
-    val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) startSpeech(context) { recognized ->
-            transcript = recognized
-            busy = true
-            scope.launch {
-                val answer = askAi(store.baseUrl(), store.model(), vault.decrypt(
-                    context.getSharedPreferences("vault_ref", 0).getString("api_key", "") ?: ""
-                ) ?: "", history, recognized)
-                reply = answer
-                status = if (answer.startsWith("خطا:")) "نیاز به تنظیم سرویس" else "پاسخ آماده است"
-                speak(answer)
-                val entry = "\nشما: $recognized\nدستیار: $answer\n"
-                history = (history + entry).takeLast(30000)
-                store.saveHistory(history)
-                busy = false
-            }
-        } else status = "اجازهٔ میکروفون داده نشد"
+    val micPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) { listening = true; onListen({ prompt = it; listening = false; status = "گفتار دریافت شد" }, { listening = false; status = it }) }
+        else status = "اجازهٔ میکروفون داده نشد."
     }
 
-    if (!configured || !unlocked) {
-        AuthScreen(
-            firstRun = !configured,
-            pin = pin, onPin = { pin = it },
-            confirm = confirm, onConfirm = { confirm = it },
-            error = loginError,
-            onSubmit = {
-                if (!configured) {
-                    if (pin.length < 6) loginError = "رمز باید دست‌کم ۶ رقم باشد."
-                    else if (pin != confirm) loginError = "رمزها یکسان نیستند."
-                    else {
-                        store.createPin(pin.toCharArray()); configured = true; unlocked = true
-                        pin = ""; confirm = ""; loginError = ""
+    MaterialTheme(colorScheme = darkColorScheme(
+        background = Night, surface = Panel, primary = Blue, onPrimary = Night,
+        onBackground = Silver, onSurface = Silver, secondary = Silver
+    )) {
+        Surface(Modifier.fillMaxSize(), color = Night) {
+            if (!unlocked) {
+                LockScreen(
+                    setup = setup, pin = pin, pin2 = pin2, error = pinError,
+                    onPin = { pin = it }, onPin2 = { pin2 = it },
+                    onSubmit = {
+                        if (setup) {
+                            if (pin.length < 4) pinError = "رمز باید دست‌کم ۴ رقم یا نویسه داشته باشد."
+                            else if (pin != pin2) pinError = "دو رمز یکسان نیستند."
+                            else { store.setPin(pin); setup = false; unlocked = true; pin = ""; pin2 = ""; pinError = "" }
+                        } else {
+                            if (store.verifyPin(pin)) { unlocked = true; pin = ""; pinError = "" }
+                            else { pinError = "رمز نادرست است."; pin = "" }
+                        }
                     }
-                } else {
-                    if (store.verifyPin(pin.toCharArray())) { unlocked = true; loginError = "" }
-                    else loginError = "رمز نادرست است."
-                    pin = ""
+                )
+            } else {
+                Column(Modifier.fillMaxSize().background(Night)) {
+                    TopBar(page, onHome = { page = "home" }, onHistory = { page = "history" }, onSettings = { page = "settings" })
+                    when (page) {
+                        "history" -> HistoryPage(history, onClear = { history = emptyList(); store.clearHistory() })
+                        "settings" -> SettingsPage(
+                            endpoint, model, apiKey,
+                            onEndpoint = { endpoint = it }, onModel = { model = it }, onKey = { apiKey = it },
+                            onSave = {
+                                store.saveEndpoint(endpoint); store.saveModel(model); store.saveApiKey(apiKey)
+                                status = "تنظیمات ذخیره شد."
+                            },
+                            onChangePin = { showPinChange = true }
+                        )
+                        "call" -> CallPage(
+                            avatar = avatar, answer = answer, speaking = speaking, mouth = mouth,
+                            listening = listening, status = status,
+                            onMic = {
+                                if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                                    listening = true
+                                    onListen({ prompt = it; listening = false; status = "گفتار دریافت شد: $it" },
+                                             { listening = false; status = it })
+                                } else micPermission.launch(Manifest.permission.RECORD_AUDIO)
+                            },
+                            onRepeat = { onSpeak(answer, speakCb) },
+                            onEnd = { onStopSpeak(); speaking = false; mouth = 0f; page = "home"; status = "تماس پایان یافت" }
+                        )
+                        else -> HomePage(
+                            avatar = avatar, answer = answer, prompt = prompt, busy = busy, status = status,
+                            onPrompt = { prompt = it },
+                            onPickAvatar = { photoPicker.launch(arrayOf("image/*")) },
+                            onCall = {
+                                val greeting = "سلام و عرض ادب! من دستیار هوشمند قیس حیدری هستم. خوش آمدید. آماده‌ام تا با احترام به پرسش‌های شما پاسخ بدهم. بفرمایید، چگونه می‌توانم کمک‌تان کنم؟"
+                                answer = greeting; page = "call"; onSpeak(greeting, speakCb); status = "در حال صحبت"
+                                history = (history + "دستیار: $greeting").takeLast(100); store.saveHistory(history)
+                            },
+                            onMic = {
+                                if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                                    listening = true; onListen({ prompt = it; listening = false; status = "گفتار دریافت شد" }, { listening = false; status = it })
+                                } else micPermission.launch(Manifest.permission.RECORD_AUDIO)
+                            },
+                            onSend = {
+                                val q = prompt.trim()
+                                if (q.isNotEmpty()) {
+                                    busy = true; status = "در حال دریافت پاسخ..."
+                                    scope.launch {
+                                        val result = withContext(Dispatchers.IO) {
+                                            runCatching { AiClient.ask(endpoint, model, apiKey, q) }
+                                        }
+                                        result.onSuccess {
+                                            answer = it; onSpeak(it, speakCb)
+                                            history = (history + "شما: $q" + "دستیار: $it").takeLast(100)
+                                            store.saveHistory(history)
+                                            status = "پاسخ آماده است"
+                                        }.onFailure { status = it.message ?: "خطا در اتصال" }
+                                        busy = false
+                                    }
+                                }
+                            },
+                            onSpeak = { onSpeak(answer, speakCb); status = "در حال پخش صدا" }
+                        )
+                    }
+                    if (showPinChange) {
+                        var oldPin by remember { mutableStateOf("") }
+                        var newPin by remember { mutableStateOf("") }
+                        AlertDialog(
+                            onDismissRequest = { showPinChange = false },
+                            title = { Text("تغییر رمز") },
+                            text = {
+                                Column {
+                                    OutlinedTextField(oldPin, { oldPin = it }, label = { Text("رمز فعلی") }, visualTransformation = PasswordVisualTransformation())
+                                    OutlinedTextField(newPin, { newPin = it }, label = { Text("رمز جدید (حداقل ۴ نویسه)") }, visualTransformation = PasswordVisualTransformation())
+                                }
+                            },
+                            confirmButton = {
+                                TextButton(onClick = {
+                                    if (store.verifyPin(oldPin) && newPin.length >= 4) {
+                                        store.setPin(newPin); showPinChange = false; status = "رمز تغییر کرد."
+                                    } else status = "رمز فعلی یا رمز جدید معتبر نیست."
+                                }) { Text("ذخیره") }
+                            },
+                            dismissButton = { TextButton(onClick = { showPinChange = false }) { Text("انصراف") } }
+                        )
+                    }
                 }
             }
-        )
-        return
-    }
-
-    Scaffold(containerColor = Ink, bottomBar = {
-        NavigationBar(containerColor = Panel) {
-            NavigationBarItem(selected = page == "home", onClick = { page = "home" },
-                icon = { Icon(Icons.Default.Home, null) }, label = { Text("خانه") })
-            NavigationBarItem(selected = page == "settings", onClick = { page = "settings" },
-                icon = { Icon(Icons.Default.Settings, null) }, label = { Text("تنظیمات") })
-            NavigationBarItem(selected = page == "history", onClick = { page = "history" },
-                icon = { Icon(Icons.Default.History, null) }, label = { Text("تاریخچه") })
-        }
-    }) { padding ->
-        when (page) {
-            "settings" -> SettingsScreen(
-                modifier = Modifier.padding(padding), baseUrl = baseUrl, onBaseUrl = { baseUrl = it },
-                model = model, onModel = { model = it }, apiKey = apiKey, onApiKey = { apiKey = it },
-                onSave = {
-                    store.saveBaseUrl(baseUrl); store.saveModel(model)
-                    val encrypted = if (apiKey.isNotBlank()) vault.encrypt(apiKey) else ""
-                    context.getSharedPreferences("vault_ref", 0).edit().putString("api_key", encrypted).apply()
-                    status = "تنظیمات ذخیره شد"
-                },
-                onPick = { photoPicker.launch(arrayOf("image/*")) }, avatar = avatar
-            )
-            "history" -> HistoryScreen(Modifier.padding(padding), history, onClear = {
-                store.clearHistory(); history = ""
-            })
-            else -> HomeScreen(
-                modifier = Modifier.padding(padding), avatar = avatar, status = status,
-                transcript = transcript, reply = reply, busy = busy,
-                onPick = { photoPicker.launch(arrayOf("image/*")) },
-                onCall = {
-                    status = "تماس آغاز شد"
-                    val greeting = "سلام و عرض ادب! من دستیار هوشمند قیس حیدری هستم. خوش آمدید. آماده‌ام تا با احترام به پرسش‌های شما پاسخ بدهم. بفرمایید، چگونه می‌توانم کمک‌تان کنم؟"
-                    reply = greeting; speak(greeting)
-                },
-                onListen = {
-                    status = "در حال شنیدن"
-                    if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
-                        startSpeech(context) { recognized ->
-                            transcript = recognized
-                            busy = true
-                            scope.launch {
-                                val answer = askAi(store.baseUrl(), store.model(), vault.decrypt(
-                                    context.getSharedPreferences("vault_ref", 0).getString("api_key", "") ?: ""
-                                ) ?: "", history, recognized)
-                                reply = answer
-                                status = if (answer.startsWith("خطا:")) "نیاز به تنظیم سرویس" else "پاسخ آماده است"
-                                speak(answer)
-                                val entry = "\nشما: $recognized\nدستیار: $answer\n"
-                                history = (history + entry).takeLast(30000)
-                                store.saveHistory(history)
-                                busy = false
-                            }
-                        }
-                    } else permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                },
-                onSpeak = { if (reply.isNotBlank()) speak(reply) }
-            )
         }
     }
 }
 
 @Composable
-private fun AuthScreen(
-    firstRun: Boolean, pin: String, onPin: (String) -> Unit,
-    confirm: String, onConfirm: (String) -> Unit, error: String, onSubmit: () -> Unit
+private fun LockScreen(
+    setup: Boolean, pin: String, pin2: String, error: String,
+    onPin: (String) -> Unit, onPin2: (String) -> Unit, onSubmit: () -> Unit
 ) {
-    Column(Modifier.fillMaxSize().background(Ink).padding(26.dp), verticalArrangement = Arrangement.Center) {
-        BrandMark()
-        Spacer(Modifier.height(28.dp))
-        Text(if (firstRun) "راه‌اندازی امن QH SMART" else "خوش آمدید", fontSize = 25.sp, fontWeight = FontWeight.Bold)
-        Text(if (firstRun) "برای حساب محلی خود یک رمز حداقل ۶ رقمی بسازید." else "برای ورود رمز خود را وارد کنید.", color = Muted)
+    Column(Modifier.fillMaxSize().padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
+        Text("QH", color = Blue, fontSize = 48.sp, fontWeight = FontWeight.Black)
+        Text("HAIDARI SMART AI", color = Silver, fontWeight = FontWeight.Bold, fontSize = 22.sp)
+        Text("نسخهٔ ۱٫۰٫۰", color = Blue, fontSize = 13.sp)
+        Spacer(Modifier.height(12.dp))
+        Text(if (setup) "برای حساب محلی QH SMART رمز بسازید" else "ورود به دستیار هوشمند", color = Muted)
         Spacer(Modifier.height(22.dp))
-        OutlinedTextField(pin, onPin, label = { Text("رمز شخصی") }, singleLine = true,
-            visualTransformation = PasswordVisualTransformation(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
-            modifier = Modifier.fillMaxWidth())
-        if (firstRun) {
-            Spacer(Modifier.height(10.dp))
-            OutlinedTextField(confirm, onConfirm, label = { Text("تکرار رمز") }, singleLine = true,
-                visualTransformation = PasswordVisualTransformation(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
-                modifier = Modifier.fillMaxWidth())
+        OutlinedTextField(pin, onPin, label = { Text(if (setup) "رمز جدید" else "رمز") }, visualTransformation = PasswordVisualTransformation(), singleLine = true)
+        if (setup) {
+            Spacer(Modifier.height(8.dp))
+            OutlinedTextField(pin2, onPin2, label = { Text("تکرار رمز") }, visualTransformation = PasswordVisualTransformation(), singleLine = true)
         }
-        if (error.isNotBlank()) Text(error, color = Color(0xFFFF7777), modifier = Modifier.padding(top = 8.dp))
-        Spacer(Modifier.height(18.dp))
-        Button(onClick = onSubmit, modifier = Modifier.fillMaxWidth().height(54.dp)) {
-            Text(if (firstRun) "ایجاد حساب و ورود" else "ورود به دستیار")
-        }
-        Text("شناسهٔ نمایشی: QH SMART", color = Muted, modifier = Modifier.padding(top = 16.dp))
+        if (error.isNotBlank()) Text(error, color = Color(0xFFFF7B7B), modifier = Modifier.padding(8.dp))
+        Spacer(Modifier.height(16.dp))
+        Button(onClick = onSubmit, modifier = Modifier.fillMaxWidth()) { Text(if (setup) "ساخت حساب" else "ورود") }
+        Text("اطلاعات ورود در همین دستگاه ذخیره می‌شود.", color = Muted, fontSize = 12.sp, modifier = Modifier.padding(top = 14.dp))
     }
 }
 
 @Composable
-private fun BrandMark() {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Box(Modifier.size(54.dp).clip(RoundedCornerShape(16.dp)).background(
-            Brush.linearGradient(listOf(Color(0xFF193B5A), Color(0xFF10151F)))
-        ).border(1.dp, Blue.copy(alpha = .7f), RoundedCornerShape(16.dp)), contentAlignment = Alignment.Center) {
-            Text("QH", color = Silver, fontSize = 22.sp, fontWeight = FontWeight.Black)
+private fun TopBar(page: String, onHome: () -> Unit, onHistory: () -> Unit, onSettings: () -> Unit) {
+    Row(Modifier.fillMaxWidth().background(Panel).padding(horizontal = 12.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text("QH", color = Blue, fontWeight = FontWeight.Black, fontSize = 23.sp)
+        Spacer(Modifier.width(8.dp))
+        Column(Modifier.weight(1f)) {
+            Text("HAIDARI SMART AI", color = Silver, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+            Text("دستیار بصری هوشمند", color = Muted, fontSize = 11.sp)
         }
-        Spacer(Modifier.width(12.dp))
-        Column {
-            Text("HAIDARI SMART AI", fontWeight = FontWeight.Bold, letterSpacing = 1.2.sp)
-            Text("PERSONAL VISUAL ASSISTANT", color = Muted, fontSize = 10.sp)
-        }
+        IconButton(onClick = onHome) { Text("⌂", color = if (page == "home") Blue else Silver, fontSize = 22.sp) }
+        IconButton(onClick = onHistory) { Icon(Icons.Default.History, null, tint = if (page == "history") Blue else Silver) }
+        IconButton(onClick = onSettings) { Icon(Icons.Default.Settings, null, tint = if (page == "settings") Blue else Silver) }
     }
 }
 
 @Composable
-private fun HomeScreen(
-    modifier: Modifier, avatar: String?, status: String, transcript: String, reply: String, busy: Boolean,
-    onPick: () -> Unit, onCall: () -> Unit, onListen: () -> Unit, onSpeak: () -> Unit
+private fun HomePage(
+    avatar: String?, answer: String, prompt: String, busy: Boolean, status: String,
+    onPrompt: (String) -> Unit, onPickAvatar: () -> Unit, onCall: () -> Unit,
+    onMic: () -> Unit, onSend: () -> Unit, onSpeak: () -> Unit
 ) {
     val transition = rememberInfiniteTransition(label = "avatar")
-    val pulse by transition.animateFloat(initialValue = 1f, targetValue = 1.035f,
-        animationSpec = infiniteRepeatable(tween(1100), RepeatMode.Reverse), label = "pulse")
-    Column(modifier.fillMaxSize().padding(horizontal = 20.dp, vertical = 16.dp)) {
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-            BrandMark()
-            Surface(color = Color(0xFF102A22), shape = CircleShape) {
-                Text("● آنلاین محلی", color = Color(0xFF75D6A5), fontSize = 11.sp, modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp))
-            }
-        }
-        Spacer(Modifier.height(18.dp))
-        Box(Modifier.weight(1f).fillMaxWidth().clip(RoundedCornerShape(28.dp))
-            .background(Brush.verticalGradient(listOf(Color(0xFF172638), Color(0xFF080D15))))
-            .border(1.dp, Blue.copy(alpha = .35f), RoundedCornerShape(28.dp)),
-            contentAlignment = Alignment.Center) {
-            Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth().padding(20.dp)) {
-                Box(Modifier.size(248.dp).scale(if (busy) pulse else 1f).clip(CircleShape)
-                    .background(Color(0xFF0B1420)).border(2.dp, Blue.copy(alpha = .8f), CircleShape),
-                    contentAlignment = Alignment.Center) {
-                    if (avatar != null) {
-                        AsyncImage(model = avatar, contentDescription = "تصویر چهرهٔ دستیار",
-                            modifier = Modifier.fillMaxSize().clip(CircleShape), contentScale = ContentScale.Crop)
-                    } else {
-                        Icon(Icons.Default.Person, null, tint = Silver, modifier = Modifier.size(120.dp))
-                    }
-                    Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(48.dp)
-                        .background(Brush.verticalGradient(listOf(Color.Transparent, Color(0xCC07111E))))
-                    )
-                    if (busy) {
-                        Surface(Modifier.align(Alignment.BottomCenter).padding(bottom = 12.dp),
-                            color = Blue, shape = CircleShape) {
-                            Text("در حال صحبت", color = Ink, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp))
-                        }
-                    }
-                }
-                Spacer(Modifier.height(18.dp))
-                Text("دستیار هوشمند قیس حیدری", fontSize = 20.sp, fontWeight = FontWeight.Bold)
-                Text(status, color = Blue, fontSize = 13.sp)
-                if (transcript.isNotBlank()) {
-                    Spacer(Modifier.height(10.dp))
-                    Text("شما گفتید: $transcript", color = Muted, fontSize = 12.sp)
-                }
-                if (reply.isNotBlank()) {
-                    Spacer(Modifier.height(12.dp))
-                    Text(reply, color = Silver, fontSize = 13.sp, lineHeight = 21.sp)
-                }
-                Spacer(Modifier.height(14.dp))
-                OutlinedButton(onClick = onPick, border = BorderStroke(1.dp, Blue.copy(alpha = .7f))) {
-                    Icon(Icons.Default.Image, null); Spacer(Modifier.width(8.dp)); Text("انتخاب یا تغییر چهره")
+    val pulse by transition.animateFloat(0.96f, 1.04f, infiniteRepeatable(tween(1100), RepeatMode.Reverse), label = "pulse")
+    Column(Modifier.fillMaxSize().padding(18.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+        Spacer(Modifier.height(12.dp))
+        Text("دستیار شخصی شما", color = Silver, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+        Text("با صدا صحبت کنید؛ پاسخ را بشنوید.", color = Muted, fontSize = 13.sp)
+        Spacer(Modifier.height(24.dp))
+        Box(
+            Modifier.size(220.dp).scale(pulse).border(2.dp, Blue, CircleShape)
+                .background(Brush.radialGradient(listOf(Color(0xFF233F5A), Panel, Night)), CircleShape)
+                .padding(8.dp), contentAlignment = Alignment.Center
+        ) {
+            if (avatar != null) {
+                AsyncImage(model = avatar, contentDescription = "تصویر آواتار", modifier = Modifier.fillMaxSize().border(2.dp, Silver, CircleShape))
+            } else {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text("QH", color = Blue, fontSize = 52.sp, fontWeight = FontWeight.Black)
+                    Text("SMART AI", color = Silver, fontSize = 13.sp)
                 }
             }
         }
-        Spacer(Modifier.height(16.dp))
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            Button(onClick = onCall, modifier = Modifier.weight(1f).height(58.dp)) {
-                Icon(Icons.Default.Videocam, null); Spacer(Modifier.width(6.dp)); Text("تماس")
+        Text(status, color = Blue, fontSize = 12.sp, modifier = Modifier.padding(top = 12.dp))
+        Spacer(Modifier.height(12.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            FilledTonalButton(onClick = onPickAvatar) {
+                Icon(Icons.Default.Photo, null); Spacer(Modifier.width(6.dp)); Text("انتخاب چهره")
             }
-            OutlinedButton(onClick = onListen, modifier = Modifier.weight(1f).height(58.dp),
-                border = BorderStroke(1.dp, Blue)) {
-                Icon(Icons.Default.Mic, null); Spacer(Modifier.width(6.dp)); Text("صحبت کنید")
-            }
-            IconButton(onClick = onSpeak, modifier = Modifier.size(56.dp).background(Panel, CircleShape)) {
-                Icon(Icons.Default.VolumeUp, "پخش پاسخ", tint = Blue)
+            Button(onClick = onCall) {
+                Icon(Icons.Default.Call, null); Spacer(Modifier.width(6.dp)); Text("تماس")
             }
         }
-        Text("نسخهٔ آزمایشی ۰٫۱٫۰ • QH VisionX", color = Muted, fontSize = 10.sp,
-            modifier = Modifier.align(Alignment.CenterHorizontally).padding(top = 10.dp))
-    }
-}
-
-@Composable
-private fun SettingsScreen(
-    modifier: Modifier, baseUrl: String, onBaseUrl: (String) -> Unit, model: String, onModel: (String) -> Unit,
-    apiKey: String, onApiKey: (String) -> Unit, onSave: () -> Unit, onPick: () -> Unit, avatar: String?
-) {
-    Column(modifier.fillMaxSize().padding(20.dp)) {
-        Text("تنظیمات دستیار", fontSize = 24.sp, fontWeight = FontWeight.Bold)
-        Text("اتصال هوش مصنوعی اختیاری است.", color = Muted)
-        Spacer(Modifier.height(18.dp))
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            if (avatar != null) AsyncImage(avatar, null, Modifier.size(64.dp).clip(CircleShape), contentScale = ContentScale.Crop)
-            else Icon(Icons.Default.AccountCircle, null, modifier = Modifier.size(64.dp), tint = Muted)
-            Spacer(Modifier.width(12.dp))
-            OutlinedButton(onClick = onPick) { Text("تغییر عکس دستیار") }
-        }
-        Spacer(Modifier.height(16.dp))
-        OutlinedTextField(baseUrl, onBaseUrl, modifier = Modifier.fillMaxWidth(),
-            label = { Text("نشانی پایهٔ API (HTTPS)") }, placeholder = { Text("https://your-server.example/v1") }, singleLine = true)
-        Spacer(Modifier.height(10.dp))
-        OutlinedTextField(model, onModel, modifier = Modifier.fillMaxWidth(), label = { Text("نام مدل") }, singleLine = true)
-        Spacer(Modifier.height(10.dp))
-        OutlinedTextField(apiKey, onApiKey, modifier = Modifier.fillMaxWidth(),
-            label = { Text("کلید API (اختیاری)") }, visualTransformation = PasswordVisualTransformation(), singleLine = true)
-        Spacer(Modifier.height(16.dp))
-        Button(onClick = onSave, modifier = Modifier.fillMaxWidth()) { Icon(Icons.Default.Save, null); Text("ذخیرهٔ تنظیمات") }
         Spacer(Modifier.height(14.dp))
-        Text("امنیت: از کلید آزمایشی یا کلید دارای محدودیت استفاده کنید. برای انتشار عمومی، کلید را در سرور خود نگه دارید.", color = Muted, fontSize = 12.sp)
+        Card(Modifier.fillMaxWidth().weight(1f, fill = false), colors = CardDefaults.cardColors(containerColor = Panel), shape = RoundedCornerShape(18.dp)) {
+            Column(Modifier.padding(14.dp)) {
+                Text("پاسخ دستیار", color = Blue, fontWeight = FontWeight.Bold)
+                Text(answer, color = Silver, modifier = Modifier.padding(top = 8.dp))
+                TextButton(onClick = onSpeak) { Text("شنیدن پاسخ") }
+            }
+        }
+        Spacer(Modifier.height(12.dp))
+        OutlinedTextField(
+            value = prompt, onValueChange = onPrompt, modifier = Modifier.fillMaxWidth(),
+            label = { Text("پرسش شما (روش جایگزین)") }, maxLines = 3
+        )
+        Spacer(Modifier.height(8.dp))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FilledTonalButton(onClick = onMic, modifier = Modifier.weight(1f)) {
+                Icon(Icons.Default.Mic, null); Spacer(Modifier.width(4.dp)); Text("گفتار")
+            }
+            Button(onClick = onSend, enabled = !busy, modifier = Modifier.weight(1f)) {
+                Icon(Icons.Default.Send, null); Spacer(Modifier.width(4.dp)); Text(if (busy) "منتظر..." else "ارسال")
+            }
+        }
+        Text("در تماس تصویری، لب آواتار با صدای پاسخ حرکت مکنه؛ کمره فقط پیش‌نمایش خودت در همین گوشی است.", color = Muted, fontSize = 10.sp, modifier = Modifier.padding(top = 8.dp))
     }
 }
 
 @Composable
-private fun HistoryScreen(modifier: Modifier, history: String, onClear: () -> Unit) {
-    Column(modifier.fillMaxSize().padding(20.dp)) {
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-            Text("تاریخچهٔ مکالمات", fontSize = 22.sp, fontWeight = FontWeight.Bold)
+private fun HistoryPage(history: List<String>, onClear: () -> Unit) {
+    Column(Modifier.fillMaxSize().padding(16.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("تاریخچهٔ مکالمات", color = Silver, fontSize = 20.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
             TextButton(onClick = onClear) { Text("پاک‌کردن") }
         }
-        if (history.isBlank()) Text("هنوز مکالمه‌ای ثبت نشده است.", color = Muted)
-        else LazyColumn { items(history.split("\n").filter { it.isNotBlank() }) { line ->
-            Surface(color = Panel, shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
-                Text(line, modifier = Modifier.padding(12.dp), color = Silver, fontSize = 13.sp)
+        if (history.isEmpty()) Text("هنوز مکالمه‌ای ذخیره نشده است.", color = Muted)
+        LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            items(history.reversed()) { item ->
+                Card(colors = CardDefaults.cardColors(containerColor = Panel)) {
+                    Text(item, color = Silver, modifier = Modifier.padding(12.dp))
+                }
             }
-        } }
+        }
     }
 }
 
-private fun startSpeech(context: android.content.Context, onText: (String) -> Unit) {
-    if (!SpeechRecognizer.isRecognitionAvailable(context)) return
-    val recognizer = SpeechRecognizer.createSpeechRecognizer(context)
-    val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-        putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-        putExtra(RecognizerIntent.EXTRA_LANGUAGE, "fa-IR")
-        putExtra(RecognizerIntent.EXTRA_PROMPT, "لطفاً صحبت کنید")
+@Composable
+private fun SettingsPage(
+    endpoint: String, model: String, apiKey: String,
+    onEndpoint: (String) -> Unit, onModel: (String) -> Unit, onKey: (String) -> Unit,
+    onSave: () -> Unit, onChangePin: () -> Unit
+) {
+    Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text("تنظیمات", color = Silver, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+        Text("برای اتصال هوش مصنوعی آنلاین، مشخصات ارائه‌دهندهٔ سازگار را وارد کنید.", color = Muted, fontSize = 12.sp)
+        OutlinedTextField(endpoint, onEndpoint, modifier = Modifier.fillMaxWidth(), label = { Text("HTTPS API Base URL") }, singleLine = true)
+        OutlinedTextField(model, onModel, modifier = Modifier.fillMaxWidth(), label = { Text("نام مدل") }, singleLine = true)
+        OutlinedTextField(apiKey, onKey, modifier = Modifier.fillMaxWidth(), label = { Text("API Key") }, visualTransformation = PasswordVisualTransformation(), singleLine = true)
+        Button(onClick = onSave, modifier = Modifier.fillMaxWidth()) { Text("ذخیرهٔ تنظیمات") }
+        OutlinedButton(onClick = onChangePin, modifier = Modifier.fillMaxWidth()) { Text("تغییر رمز ورود") }
+        Text("کلید API با Android Keystore رمزگذاری می‌شود؛ با این حال برای انتشار عمومی، کلید دائمی باید در سرور امن نگهداری شود.", color = Muted, fontSize = 11.sp)
+        Text("کیفیت صدای دری و جنسیت صدا وابسته به موتور گفتاری نصب‌شده در گوشی است.", color = Muted, fontSize = 11.sp)
     }
-    recognizer.setRecognitionListener(object : android.speech.RecognitionListener {
-        override fun onReadyForSpeech(params: Bundle?) {}
-        override fun onBeginningOfSpeech() {}
-        override fun onRmsChanged(rmsdB: Float) {}
-        override fun onBufferReceived(buffer: ByteArray?) {}
-        override fun onEndOfSpeech() {}
-        override fun onError(error: Int) { recognizer.destroy() }
-        override fun onResults(results: Bundle?) {
-            val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
-            if (!text.isNullOrBlank()) onText(text)
-            recognizer.destroy()
-        }
-        override fun onPartialResults(partialResults: Bundle?) {}
-        override fun onEvent(eventType: Int, params: Bundle?) {}
-    })
-    recognizer.startListening(intent)
 }
 
-private suspend fun askAi(baseUrl: String, model: String, apiKey: String, history: String, prompt: String): String =
-    withContext(Dispatchers.IO) {
-        if (baseUrl.isBlank() || apiKey.isBlank()) {
-            return@withContext "برای دریافت پاسخ هوش مصنوعی، نشانی HTTPS و کلید API را در تنظیمات وارد کنید. فعلاً می‌توانم صدای معرفی و رابط تماس را اجرا کنم."
+
+@Composable
+private fun CallPage(
+    avatar: String?, answer: String, speaking: Boolean, mouth: Float,
+    listening: Boolean, status: String,
+    onMic: () -> Unit, onRepeat: () -> Unit, onEnd: () -> Unit
+) {
+    val context = LocalContext.current
+    var camGranted by remember { mutableStateOf(
+        ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) }
+    val camPerm = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { camGranted = it }
+    val mouthAnim by animateFloatAsState(if (speaking) mouth else 0f, tween(70), label = "mouth")
+    val transition = rememberInfiniteTransition(label = "wave")
+    val wave by transition.animateFloat(0f, 6.28f, infiniteRepeatable(tween(900), RepeatMode.Restart), label = "wave")
+    Column(Modifier.fillMaxSize().padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+        Text("تماس تصویری با آواتار", color = Silver, fontSize = 21.sp, fontWeight = FontWeight.Bold)
+        Text("در همین گوشی است؛ تماس با شخص دیگر یا سرور نیست. لب آواتار با صدای پاسخ حرکت مکنه.",
+            color = Muted, fontSize = 11.sp)
+        Spacer(Modifier.height(14.dp))
+        Box(Modifier.fillMaxWidth().weight(1f).background(Panel, RoundedCornerShape(22.dp))
+            .border(2.dp, if (speaking) Blue else Muted, RoundedCornerShape(22.dp)),
+            contentAlignment = Alignment.Center) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Box(Modifier.size(240.dp), contentAlignment = Alignment.Center) {
+                    if (avatar != null) {
+                        AsyncImage(model = avatar, contentDescription = "آواتار",
+                            modifier = Modifier.fillMaxSize().border(3.dp, Blue, CircleShape))
+                    } else {
+                        Canvas(Modifier.fillMaxSize()) {
+                            drawCircle(Color(0xFF233F5A), radius = size.minDimension / 2)
+                            drawCircle(Blue, radius = size.minDimension / 2, style = Stroke(5f))
+                            // eyes
+                            drawCircle(Silver, 11f, Offset(size.width * 0.38f, size.height * 0.40f))
+                            drawCircle(Silver, 11f, Offset(size.width * 0.62f, size.height * 0.40f))
+                        }
+                    }
+                    // Animated mouth synced to TTS (vowel/consonant openness + timing)
+                    Canvas(Modifier.size(240.dp)) {
+                        val open = 6f + mouthAnim * 34f
+                        drawOval(Color(0xFF7A2436),
+                            topLeft = Offset(size.width * 0.40f, size.height * 0.68f - open / 2),
+                            size = Size(size.width * 0.20f, open))
+                        drawOval(Color(0xFFFF8FA3),
+                            topLeft = Offset(size.width * 0.44f, size.height * 0.68f - open / 4),
+                            size = Size(size.width * 0.12f, open / 2))
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
+                // Voice waveform
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                    for (i in 0 until 15) {
+                        val h = if (speaking || listening)
+                            8 + (kotlin.math.abs(kotlin.math.sin(wave + i * 0.7f)) * (10 + mouthAnim * 26)).toInt()
+                        else 8
+                        Box(Modifier.width(5.dp).height(h.dp)
+                            .background(if (listening) Color(0xFF4ADE80) else Blue, RoundedCornerShape(3.dp)))
+                    }
+                }
+                Text(when { speaking -> "🗣 در حال صحبت…"; listening -> "🎧 در حال شنیدن…"; else -> status },
+                    color = Blue, fontSize = 13.sp, modifier = Modifier.padding(top = 8.dp))
+            }
+            // Camera PiP (your own preview only, nothing is sent anywhere)
+            Box(Modifier.align(Alignment.TopEnd).padding(12.dp).size(width = 92.dp, height = 124.dp)
+                .background(Night, RoundedCornerShape(14.dp)).border(2.dp, Silver, RoundedCornerShape(14.dp)),
+                contentAlignment = Alignment.Center) {
+                if (camGranted) CameraPreview(Modifier.fillMaxSize())
+                else Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text("📷", fontSize = 22.sp)
+                    TextButton(onClick = { camPerm.launch(Manifest.permission.CAMERA) }) {
+                        Text("کمرهٔ من", color = Blue, fontSize = 11.sp)
+                    }
+                }
+            }
         }
-        if (!baseUrl.startsWith("https://")) return@withContext "خطا: فقط نشانی امن HTTPS پذیرفته می‌شود."
-        runCatching {
-            val url = URL(baseUrl.trimEnd('/') + "/chat/completions")
-            val conn = (url.openConnection() as HttpURLConnection).apply {
-                requestMethod = "POST"
-                connectTimeout = 15000
-                readTimeout = 30000
-                doOutput = true
-                setRequestProperty("Content-Type", "application/json")
-                setRequestProperty("Authorization", "Bearer $apiKey")
+        Spacer(Modifier.height(10.dp))
+        Card(Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = Panel),
+            shape = RoundedCornerShape(16.dp)) {
+            Text(answer, color = Silver, modifier = Modifier.padding(12.dp), fontSize = 14.sp)
+        }
+        Spacer(Modifier.height(12.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            FilledTonalButton(onClick = onMic) { Icon(Icons.Default.Mic, null); Spacer(Modifier.width(5.dp)); Text("صحبت کو") }
+            FilledTonalButton(onClick = onRepeat) { Text("🔁 دوباره بگو") }
+            Button(onClick = onEnd, colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626))) {
+                Text("📞 پایان تماس", color = Color.White)
             }
-            val messages = JSONArray()
-            messages.put(JSONObject().put("role", "system").put("content",
-                "شما دستیار هوشمند قیس حیدری هستید. به زبان دری افغانستان، رسمی، مؤدبانه و دقیق پاسخ دهید."))
-            if (history.isNotBlank()) {
-                messages.put(JSONObject().put("role", "user").put("content", "خلاصهٔ سابقهٔ مکالمه:\n" + history.takeLast(5000)))
-            }
-            messages.put(JSONObject().put("role", "user").put("content", prompt))
-            val body = JSONObject().put("model", model).put("messages", messages).put("temperature", 0.5)
-            conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
-            val stream = if (conn.responseCode in 200..299) conn.inputStream else conn.errorStream
-            val response = stream.bufferedReader().use { it.readText() }
-            if (conn.responseCode !in 200..299) error("HTTP ${conn.responseCode}: ${response.take(500)}")
-            JSONObject(response).getJSONArray("choices").getJSONObject(0)
-                .getJSONObject("message").getString("content")
-        }.getOrElse { "خطا: اتصال به سرویس هوش مصنوعی موفق نشد. ${it.message ?: "خطای نامشخص"}" }
+        }
     }
+}
+
+@Composable
+private fun CameraPreview(modifier: Modifier = Modifier) {
+    val context = LocalContext.current
+    var device by remember { mutableStateOf<CameraDevice?>(null) }
+    DisposableEffect(Unit) { onDispose { device?.close() } }
+    AndroidView(factory = { ctx ->
+        TextureView(ctx).apply {
+            surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
+                    val cm = ctx.getSystemService(android.content.Context.CAMERA_SERVICE) as CameraManager
+                    val front = cm.cameraIdList.firstOrNull { id ->
+                        cm.getCameraCharacteristics(id)
+                            .get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_FRONT
+                    } ?: cm.cameraIdList.firstOrNull() ?: return
+                    try {
+                        cm.openCamera(front, object : CameraDevice.StateCallback() {
+                            override fun onOpened(cam: CameraDevice) {
+                                device = cam
+                                st.setDefaultBufferSize(640, 480)
+                                val surface = Surface(st)
+                                cam.createCaptureSession(listOf(surface),
+                                    object : CameraCaptureSession.StateCallback() {
+                                        override fun onConfigured(session: CameraCaptureSession) {
+                                            val req = cam.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+                                            req.addTarget(surface)
+                                            session.setRepeatingRequest(req.build(), null, null)
+                                        }
+                                        override fun onConfigureFailed(session: CameraCaptureSession) {}
+                                    }, null)
+                            }
+                            override fun onDisconnected(cam: CameraDevice) { cam.close() }
+                            override fun onError(cam: CameraDevice, error: Int) { cam.close() }
+                        }, null)
+                    } catch (_: SecurityException) { }
+                }
+                override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {}
+                override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean { device?.close(); return true }
+                override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
+            }
+        }
+    }, modifier = modifier)
+}
